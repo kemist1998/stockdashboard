@@ -283,9 +283,7 @@ def search_yahoo_tickers(query: str, max_results: int = 8) -> list[dict]:
     return matches
 
 
-def format_large_number(val: float | int | None, prefix: str = "$") -> str:
-    if val is None or (isinstance(val, float) and math.isnan(val)):
-        return "N/A"
+def format_large_number(val: float | int, prefix: str = "$") -> str:
     num = float(val)
     sign = "-" if num < 0 else ""
     num = abs(num)
@@ -319,161 +317,124 @@ def format_news_date(raw_date) -> str:
     return ""
 
 
-def _build_fundamentals_and_news_payload(symbol: str) -> tuple[dict, list[dict], bool]:
-    """Calculate key financial metrics from cloud-reliable yfinance endpoints & fetch news."""
+def _build_yahoo_scraped_payload(symbol: str) -> tuple[dict, list[dict]]:
+    """Fetch only directly scraped Yahoo Finance metrics and headlines (no calculations)."""
     t = yf.Ticker(symbol)
 
-    # 1. Market Cap, 52W Range, Currency, Last Price, and Shares Outstanding via fast_info
-    market_cap = None
-    low_52 = None
-    high_52 = None
-    currency = "USD"
-    last_price = None
-    shares_out = None
+    try:
+        info = t.info or {}
+    except Exception:
+        info = {}
 
     try:
         fast = t.fast_info
-        market_cap = getattr(fast, "market_cap", None)
-        low_52 = getattr(fast, "year_low", None)
-        high_52 = getattr(fast, "year_high", None)
-        currency = getattr(fast, "currency", None) or "USD"
-        last_price = getattr(fast, "last_price", None)
-        shares_out = getattr(fast, "shares", None)
+        fast_mcap = getattr(fast, "market_cap", None)
+        fast_low_52 = getattr(fast, "year_low", None)
+        fast_high_52 = getattr(fast, "year_high", None)
+        fast_currency = getattr(fast, "currency", None)
+        fast_prev_close = getattr(fast, "previous_close", None)
+        fast_open = getattr(fast, "open", None)
+        fast_day_low = getattr(fast, "day_low", None)
+        fast_day_high = getattr(fast, "day_high", None)
+        fast_last_vol = getattr(fast, "last_volume", None)
     except Exception:
-        pass
+        fast_mcap = None
+        fast_low_52 = None
+        fast_high_52 = None
+        fast_currency = None
+        fast_prev_close = None
+        fast_open = None
+        fast_day_low = None
+        fast_day_high = None
+        fast_last_vol = None
 
-    if shares_out is None and market_cap and last_price and float(last_price) > 0:
-        shares_out = float(market_cap) / float(last_price)
+    try:
+        targets = t.analyst_price_targets
+        if not isinstance(targets, dict):
+            targets = {}
+    except Exception:
+        targets = {}
 
+    currency = info.get("currency") or fast_currency or "USD"
     curr_prefix = "$" if currency == "USD" else f"{currency} "
 
-    # 2. Revenue (TTM), YoY Revenue Growth, Net Income (TTM), Profit Margin, EPS (TTM)
-    total_rev = None
-    rev_growth = None
-    net_inc_ttm = None
-    profit_margin = None
-    trailing_eps = None
+    metrics: list[tuple[str, str]] = []
 
-    try:
-        inc = t.quarterly_income_stmt
-        if inc is not None and not inc.empty:
-            recent_q = inc.iloc[:, :4]
+    market_cap = info.get("marketCap") if info.get("marketCap") is not None else fast_mcap
+    if market_cap is not None:
+        metrics.append(("Market Cap", format_large_number(market_cap, prefix=curr_prefix)))
 
-            if "Total Revenue" in recent_q.index:
-                rev_vals = recent_q.loc["Total Revenue"].dropna()
-                if not rev_vals.empty:
-                    total_rev = float(rev_vals.sum())
+    if info.get("trailingPE") is not None:
+        metrics.append(("Trailing P/E", f"{float(info['trailingPE']):.2f}x"))
 
-            if "Total Revenue" in inc.index and inc.shape[1] >= 5:
-                q_latest = inc.loc["Total Revenue"].iloc[0]
-                q_yoy = inc.loc["Total Revenue"].iloc[4]
-                if pd.notna(q_latest) and pd.notna(q_yoy) and float(q_yoy) != 0:
-                    rev_growth = (float(q_latest) - float(q_yoy)) / abs(float(q_yoy))
+    if info.get("forwardPE") is not None:
+        metrics.append(("Forward P/E", f"{float(info['forwardPE']):.2f}x"))
 
-            for ni_label in ("Net Income", "Net Income Common Stockholders"):
-                if ni_label in recent_q.index:
-                    ni_vals = recent_q.loc[ni_label].dropna()
-                    if not ni_vals.empty:
-                        net_inc_ttm = float(ni_vals.sum())
-                        break
+    if info.get("trailingEps") is not None:
+        metrics.append(("EPS (TTM)", f"{curr_prefix}{float(info['trailingEps']):,.2f}"))
 
-            if total_rev and total_rev != 0 and net_inc_ttm is not None:
-                profit_margin = net_inc_ttm / total_rev
+    if info.get("forwardEps") is not None:
+        metrics.append(("Forward EPS", f"{curr_prefix}{float(info['forwardEps']):,.2f}"))
 
-            for eps_label in ("Diluted EPS", "Basic EPS"):
-                if eps_label in recent_q.index:
-                    eps_vals = recent_q.loc[eps_label].dropna()
-                    if len(eps_vals) >= 4:
-                        trailing_eps = float(eps_vals.sum())
-                        break
-    except Exception:
-        pass
+    if info.get("totalRevenue") is not None:
+        metrics.append(
+            ("Revenue (TTM)", format_large_number(info["totalRevenue"], prefix=curr_prefix))
+        )
 
-    # Derive EPS (TTM) from Net Income / Shares Outstanding if quarterly EPS rows aren't populated
-    if trailing_eps is None and net_inc_ttm is not None and shares_out and float(shares_out) > 0:
-        trailing_eps = net_inc_ttm / float(shares_out)
+    if info.get("revenueGrowth") is not None:
+        metrics.append(("Revenue Growth (YoY)", f"{float(info['revenueGrowth']) * 100.0:+.2f}%"))
 
-    # 3. Free Cash Flow (TTM) from quarterly_cashflow
-    fcf = None
-    try:
-        cf = t.quarterly_cashflow
-        if cf is not None and not cf.empty:
-            recent_cf = cf.iloc[:, :4]
-            if "Free Cash Flow" in recent_cf.index:
-                fcf_vals = recent_cf.loc["Free Cash Flow"].dropna()
-                if not fcf_vals.empty:
-                    fcf = float(fcf_vals.sum())
-            elif (
-                "Operating Cash Flow" in recent_cf.index
-                and "Capital Expenditure" in recent_cf.index
-            ):
-                ocf = recent_cf.loc["Operating Cash Flow"].dropna()
-                capex = recent_cf.loc["Capital Expenditure"].dropna()
-                if not ocf.empty and not capex.empty:
-                    # CapEx is typically reported as a negative number in yfinance
-                    fcf = float(ocf.sum()) + float(capex.sum())
-    except Exception:
-        pass
+    if info.get("profitMargins") is not None:
+        metrics.append(("Profit Margin", f"{float(info['profitMargins']) * 100.0:.2f}%"))
 
-    # 4. Trailing P/E = Market Cap / Net Income (TTM) (fallback: Last Price / EPS)
-    trailing_pe = None
-    if market_cap and net_inc_ttm and net_inc_ttm > 0:
-        trailing_pe = float(market_cap) / float(net_inc_ttm)
-    elif last_price and trailing_eps and trailing_eps > 0:
-        trailing_pe = float(last_price) / float(trailing_eps)
+    if info.get("freeCashflow") is not None:
+        metrics.append(
+            ("Free Cash Flow", format_large_number(info["freeCashflow"], prefix=curr_prefix))
+        )
 
-    # 5. Trailing 12M Dividend Yield from t.dividends
-    div_str = "N/A"
-    try:
-        divs = t.dividends
-        if divs is not None and not divs.empty and last_price and float(last_price) > 0:
-            cutoff = divs.index.max() - pd.Timedelta(days=365)
-            ttm_div = float(divs[divs.index > cutoff].sum())
-            if ttm_div > 0:
-                div_str = f"{(ttm_div / float(last_price)) * 100.0:.2f}%"
-    except Exception:
-        pass
+    low_52 = info.get("fiftyTwoWeekLow") if info.get("fiftyTwoWeekLow") is not None else fast_low_52
+    high_52 = info.get("fiftyTwoWeekHigh") if info.get("fiftyTwoWeekHigh") is not None else fast_high_52
+    if low_52 is not None and high_52 is not None:
+        metrics.append(
+            ("52-Week Range", f"{curr_prefix}{float(low_52):,.2f} – {curr_prefix}{float(high_52):,.2f}")
+        )
 
-    # 6. 5-Year Monthly Beta vs S&P 500 (^GSPC)
-    beta_val = None
-    if not symbol.startswith("^"):
-        try:
-            s_hist = load_data(symbol, "5y", "1mo")["Close"].pct_change().dropna()
-            m_hist = load_data("^GSPC", "5y", "1mo")["Close"].pct_change().dropna()
-            # Normalize timezone index so inner join aligns cleanly
-            s_hist.index = s_hist.index.tz_localize(None)
-            m_hist.index = m_hist.index.tz_localize(None)
-            joined = pd.concat([s_hist, m_hist], axis=1, join="inner").dropna()
-            if len(joined) >= 24:
-                cov = joined.iloc[:, 0].cov(joined.iloc[:, 1])
-                var = joined.iloc[:, 1].var()
-                if var and var > 0:
-                    beta_val = float(cov / var)
-        except Exception:
-            pass
+    day_low = info.get("dayLow") if info.get("dayLow") is not None else fast_day_low
+    day_high = info.get("dayHigh") if info.get("dayHigh") is not None else fast_day_high
+    if day_low is not None and day_high is not None:
+        metrics.append(
+            ("Day Range", f"{curr_prefix}{float(day_low):,.2f} – {curr_prefix}{float(day_high):,.2f}")
+        )
 
-    margin_str = f"{profit_margin * 100.0:.2f}%" if profit_margin is not None else "N/A"
-    rev_growth_str = f"{rev_growth * 100.0:+.2f}%" if rev_growth is not None else "N/A"
-    range_52_str = (
-        f"{curr_prefix}{low_52:,.2f} – {curr_prefix}{high_52:,.2f}"
-        if (low_52 is not None and high_52 is not None)
-        else "N/A"
+    prev_close = info.get("previousClose") if info.get("previousClose") is not None else fast_prev_close
+    if prev_close is not None:
+        metrics.append(("Previous Close", f"{curr_prefix}{float(prev_close):,.2f}"))
+
+    open_price = info.get("open") if info.get("open") is not None else fast_open
+    if open_price is not None:
+        metrics.append(("Open", f"{curr_prefix}{float(open_price):,.2f}"))
+
+    volume = info.get("volume") if info.get("volume") is not None else fast_last_vol
+    if volume is not None:
+        metrics.append(("Volume", f"{int(volume):,}"))
+
+    if info.get("dividendYield") is not None:
+        dy = float(info["dividendYield"])
+        div_pct = dy * 100.0 if dy < 0.25 else dy
+        metrics.append(("Dividend Yield", f"{div_pct:.2f}%"))
+
+    if info.get("beta") is not None:
+        metrics.append(("Beta (5Y)", f"{float(info['beta']):.2f}"))
+
+    target_mean = (
+        info.get("targetMeanPrice")
+        if info.get("targetMeanPrice") is not None
+        else targets.get("mean")
     )
+    if target_mean is not None:
+        metrics.append(("Analyst Target Mean", f"{curr_prefix}{float(target_mean):,.2f}"))
 
-    metrics = [
-        ("Market Cap", format_large_number(market_cap, prefix=curr_prefix)),
-        ("Trailing P/E", f"{trailing_pe:.2f}x" if trailing_pe is not None else "N/A"),
-        ("EPS (TTM)", f"{curr_prefix}{trailing_eps:,.2f}" if trailing_eps is not None else "N/A"),
-        ("Revenue (TTM)", format_large_number(total_rev, prefix=curr_prefix)),
-        ("Revenue Growth (YoY)", rev_growth_str),
-        ("Profit Margin", margin_str),
-        ("Free Cash Flow (TTM)", format_large_number(fcf, prefix=curr_prefix)),
-        ("52-Week Range", range_52_str),
-        ("Dividend Yield (TTM)", div_str),
-        ("Beta (5Y)", f"{beta_val:.2f}" if beta_val is not None else "N/A"),
-    ]
-
-    # 7. News headlines
+    # Latest Yahoo Finance news headlines
     try:
         raw_news = t.news or []
     except Exception:
@@ -514,57 +475,75 @@ def _build_fundamentals_and_news_payload(symbol: str) -> tuple[dict, list[dict],
             }
         )
 
-    fundamentals = {"metrics": metrics}
-    has_any_metric = any(val != "N/A" for _, val in metrics)
-    return fundamentals, headlines, has_any_metric
+    fundamentals = {
+        "company_name": info.get("longName") or info.get("shortName") or symbol,
+        "sector": info.get("sector") or "",
+        "industry": info.get("industry") or "",
+        "metrics": metrics,
+    }
+    return fundamentals, headlines
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def _cached_fundamentals_and_news(symbol: str) -> tuple[dict, list[dict]]:
-    fundamentals, headlines, has_any_metric = _build_fundamentals_and_news_payload(symbol)
-    if not has_any_metric and not headlines:
-        raise RuntimeError(f"Empty fundamental payload for {symbol}")
+def _cached_yahoo_scraped_data(symbol: str) -> tuple[dict, list[dict]]:
+    fundamentals, headlines = _build_yahoo_scraped_payload(symbol)
+    if not fundamentals["metrics"] and not headlines:
+        raise RuntimeError(f"No scraped Yahoo Finance data returned for {symbol}")
     return fundamentals, headlines
 
 
 def fetch_ticker_fundamentals_and_news(symbol: str) -> tuple[dict, list[dict]]:
-    """Retrieve calculated fundamentals & news without caching transient rate-limit failures."""
-    cache_store = st.session_state.setdefault("fundamentals_fallback_cache", {})
+    """Fetch scraped Yahoo Finance fields without caching temporary rate-limit failures."""
+    cache_store = st.session_state.setdefault("yahoo_scraped_cache", {})
     try:
-        fundamentals, headlines = _cached_fundamentals_and_news(symbol)
+        fundamentals, headlines = _cached_yahoo_scraped_data(symbol)
         cache_store[symbol] = (fundamentals, headlines)
         return fundamentals, headlines
     except Exception:
         if symbol in cache_store:
             return cache_store[symbol]
-        fundamentals, headlines, _ = _build_fundamentals_and_news_payload(symbol)
-        return fundamentals, headlines
+        return _build_yahoo_scraped_payload(symbol)
 
 
 def render_viewer_fundamentals_and_news(symbol: str):
-    """Render calculated key financial metrics and latest headlines below the Stock Viewer."""
+    """Render scraped Yahoo Finance metrics and latest headlines below the Stock Viewer."""
     fundamentals, headlines = fetch_ticker_fundamentals_and_news(symbol)
 
-    st.markdown("#### Key Financial Metrics & Recent Headlines")
+    st.markdown("#### Yahoo Finance Data & Recent Headlines")
+
+    meta_parts = [
+        p
+        for p in (
+            fundamentals.get("company_name"),
+            fundamentals.get("sector"),
+            fundamentals.get("industry"),
+        )
+        if p
+    ]
+    if meta_parts:
+        st.caption(" · ".join(meta_parts))
 
     metrics_list = fundamentals.get("metrics") or []
     with st.container(border=True):
-        cols_per_row = 5
-        for row_start in range(0, len(metrics_list), cols_per_row):
-            row_items = metrics_list[row_start : row_start + cols_per_row]
-            cols = st.columns(cols_per_row, gap="medium")
-            for idx, (m_label, m_value) in enumerate(row_items):
-                with cols[idx]:
-                    st.markdown(
-                        f"<div style='padding:4px 2px;'>"
-                        f"<div style='font-size:0.78rem; opacity:0.7; font-weight:600;'>"
-                        f"{m_label}</div>"
-                        f"<div style='font-size:1.12rem; font-weight:700; "
-                        f"font-variant-numeric:tabular-nums; margin-top:2px;'>"
-                        f"{m_value}</div>"
-                        f"</div>",
-                        unsafe_allow_html=True,
-                    )
+        if not metrics_list:
+            st.caption("No scraped Yahoo Finance metrics available for this symbol.")
+        else:
+            cols_per_row = min(4, len(metrics_list))
+            for row_start in range(0, len(metrics_list), cols_per_row):
+                row_items = metrics_list[row_start : row_start + cols_per_row]
+                cols = st.columns(cols_per_row, gap="medium")
+                for idx, (m_label, m_value) in enumerate(row_items):
+                    with cols[idx]:
+                        st.markdown(
+                            f"<div style='padding:4px 2px;'>"
+                            f"<div style='font-size:0.78rem; opacity:0.7; font-weight:600;'>"
+                            f"{m_label}</div>"
+                            f"<div style='font-size:1.12rem; font-weight:700; "
+                            f"font-variant-numeric:tabular-nums; margin-top:2px;'>"
+                            f"{m_value}</div>"
+                            f"</div>",
+                            unsafe_allow_html=True,
+                        )
 
     with st.container(border=True):
         st.markdown(f"**Latest Headlines for {symbol}**")
@@ -1174,7 +1153,7 @@ def render_dashboard():
             key=f"download_{selected_viewer}_{period}_{interval}",
         )
 
-    # 4. Calculated Key Financial Metrics & Latest Headlines Below Stock Viewer
+    # 4. Scraped Yahoo Finance Data & Latest Headlines Below Stock Viewer
     render_viewer_fundamentals_and_news(selected_viewer)
 
 
