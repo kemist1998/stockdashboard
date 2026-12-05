@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import math
 import requests
 
@@ -281,6 +281,220 @@ def search_yahoo_tickers(query: str, max_results: int = 8) -> list[dict]:
             label = f"{label} ({meta})"
         matches.append({"symbol": symbol, "label": label})
     return matches
+
+
+def format_large_number(val: float | int | None, prefix: str = "$") -> str:
+    if val is None or (isinstance(val, float) and math.isnan(val)):
+        return "N/A"
+    num = float(val)
+    sign = "-" if num < 0 else ""
+    num = abs(num)
+    if num >= 1e12:
+        return f"{sign}{prefix}{num / 1e12:.2f}T"
+    if num >= 1e9:
+        return f"{sign}{prefix}{num / 1e9:.2f}B"
+    if num >= 1e6:
+        return f"{sign}{prefix}{num / 1e6:.2f}M"
+    if num >= 1e3:
+        return f"{sign}{prefix}{num / 1e3:.2f}K"
+    return f"{sign}{prefix}{num:,.2f}"
+
+
+def format_news_date(raw_date) -> str:
+    if not raw_date:
+        return ""
+    if isinstance(raw_date, (int, float)):
+        try:
+            dt = datetime.fromtimestamp(raw_date, tz=timezone.utc)
+            return dt.strftime("%b %d, %Y %H:%M UTC")
+        except Exception:
+            return ""
+    if isinstance(raw_date, str):
+        try:
+            cleaned = raw_date.replace("Z", "+00:00")
+            dt = datetime.fromisoformat(cleaned)
+            return dt.strftime("%b %d, %Y %H:%M")
+        except Exception:
+            return raw_date[:16]
+    return ""
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_ticker_fundamentals_and_news(symbol: str) -> tuple[dict, list[dict]]:
+    """Fetch key financial metrics and latest headlines for the Stock Viewer ticker."""
+    try:
+        t = yf.Ticker(symbol)
+        info = t.info or {}
+    except Exception:
+        info = {}
+
+    try:
+        raw_news = t.news or []
+    except Exception:
+        raw_news = []
+
+    currency = info.get("currency") or "USD"
+    curr_prefix = "$" if currency == "USD" else f"{currency} "
+
+    company_name = (
+        info.get("longName") or info.get("shortName") or symbol
+    )
+    sector = info.get("sector") or ""
+    industry = info.get("industry") or ""
+    quote_type = info.get("quoteType") or ""
+
+    div_yield = info.get("dividendYield")
+    if div_yield is not None:
+        # yfinance returns dividendYield either as a fraction (0.005) or percent (0.50) depending on version
+        div_pct = div_yield * 100.0 if div_yield < 0.25 else float(div_yield)
+        div_str = f"{div_pct:.2f}%"
+    else:
+        div_str = "N/A"
+
+    profit_margin = info.get("profitMargins")
+    margin_str = f"{profit_margin * 100.0:.2f}%" if profit_margin is not None else "N/A"
+
+    rev_growth = info.get("revenueGrowth")
+    rev_growth_str = f"{rev_growth * 100.0:+.2f}%" if rev_growth is not None else "N/A"
+
+    low_52 = info.get("fiftyTwoWeekLow")
+    high_52 = info.get("fiftyTwoWeekHigh")
+    if low_52 is not None and high_52 is not None:
+        range_52_str = f"{curr_prefix}{low_52:,.2f} – {curr_prefix}{high_52:,.2f}"
+    else:
+        range_52_str = "N/A"
+
+    fundamentals = {
+        "company_name": company_name,
+        "sector": sector,
+        "industry": industry,
+        "quote_type": quote_type,
+        "metrics": [
+            ("Market Cap", format_large_number(info.get("marketCap"), prefix=curr_prefix)),
+            (
+                "Trailing P/E",
+                f"{info['trailingPE']:.2f}x" if info.get("trailingPE") is not None else "N/A",
+            ),
+            (
+                "Forward P/E",
+                f"{info['forwardPE']:.2f}x" if info.get("forwardPE") is not None else "N/A",
+            ),
+            (
+                "EPS (TTM)",
+                f"{curr_prefix}{info['trailingEps']:,.2f}"
+                if info.get("trailingEps") is not None
+                else "N/A",
+            ),
+            ("Revenue (TTM)", format_large_number(info.get("totalRevenue"), prefix=curr_prefix)),
+            ("Revenue Growth (YoY)", rev_growth_str),
+            ("Profit Margin", margin_str),
+            ("Free Cash Flow", format_large_number(info.get("freeCashflow"), prefix=curr_prefix)),
+            ("52-Week Range", range_52_str),
+            ("Dividend Yield", div_str),
+            (
+                "Beta (5Y)",
+                f"{info['beta']:.2f}" if info.get("beta") is not None else "N/A",
+            ),
+            (
+                "Analyst Target Mean",
+                f"{curr_prefix}{info['targetMeanPrice']:,.2f}"
+                if info.get("targetMeanPrice") is not None
+                else "N/A",
+            ),
+        ],
+    }
+
+    headlines = []
+    for item in raw_news[:8]:
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content") if isinstance(item.get("content"), dict) else item
+        title = (content.get("title") or "").strip()
+        if not title:
+            continue
+
+        provider = content.get("provider")
+        publisher = (
+            provider.get("displayName", "")
+            if isinstance(provider, dict)
+            else (content.get("publisher") or "")
+        )
+
+        canonical = content.get("canonicalUrl")
+        click_through = content.get("clickThroughUrl")
+        if isinstance(canonical, dict) and canonical.get("url"):
+            link = canonical["url"]
+        elif isinstance(click_through, dict) and click_through.get("url"):
+            link = click_through["url"]
+        else:
+            link = content.get("link") or ""
+
+        raw_date = content.get("pubDate") or content.get("providerPublishTime")
+        headlines.append(
+            {
+                "title": title,
+                "publisher": publisher,
+                "link": link,
+                "pub_date": format_news_date(raw_date),
+            }
+        )
+
+    return fundamentals, headlines
+
+
+def render_viewer_fundamentals_and_news(symbol: str):
+    """Render key financial metrics and latest headlines below the Stock Viewer."""
+    fundamentals, headlines = fetch_ticker_fundamentals_and_news(symbol)
+
+    st.markdown("#### Key Financial Metrics & Recent Headlines")
+
+    meta_parts = [
+        p
+        for p in (
+            fundamentals.get("company_name"),
+            fundamentals.get("sector"),
+            fundamentals.get("industry"),
+        )
+        if p
+    ]
+    if meta_parts:
+        st.caption(" · ".join(meta_parts))
+
+    metrics_list = fundamentals.get("metrics") or []
+    with st.container(border=True):
+        cols_per_row = 4
+        for row_start in range(0, len(metrics_list), cols_per_row):
+            row_items = metrics_list[row_start : row_start + cols_per_row]
+            cols = st.columns(cols_per_row, gap="medium")
+            for idx, (m_label, m_value) in enumerate(row_items):
+                with cols[idx]:
+                    st.markdown(
+                        f"<div style='padding:4px 2px;'>"
+                        f"<div style='font-size:0.78rem; opacity:0.7; font-weight:600;'>"
+                        f"{m_label}</div>"
+                        f"<div style='font-size:1.12rem; font-weight:700; "
+                        f"font-variant-numeric:tabular-nums; margin-top:2px;'>"
+                        f"{m_value}</div>"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
+
+    with st.container(border=True):
+        st.markdown(f"**Latest Headlines for {symbol}**")
+        if not headlines:
+            st.caption("No recent headlines returned for this symbol.")
+            return
+
+        for idx, article in enumerate(headlines):
+            meta_line = " · ".join(
+                p for p in (article["publisher"], article["pub_date"]) if p
+            )
+            if article["link"]:
+                st.markdown(f"- **[{article['title']}]({article['link']})**")
+            else:
+                st.markdown(f"- **{article['title']}**")
+            if meta_line:
+                st.caption(f"  {meta_line}")
 
 
 def _nice_step(span: float, target_intervals: int = 2) -> float:
@@ -771,15 +985,16 @@ def render_dashboard():
             + followed_symbols
         )
     )
-    current_viewer = st.session_state["viewer_ticker"]
-    default_idx = (
-        viewer_options.index(current_viewer) if current_viewer in viewer_options else 0
-    )
+
+    if (
+        "stock_viewer_select" not in st.session_state
+        or st.session_state["stock_viewer_select"] not in viewer_options
+    ):
+        st.session_state["stock_viewer_select"] = st.session_state["viewer_ticker"]
 
     selected_viewer = st.selectbox(
         "Stock Viewer Ticker",
         options=viewer_options,
-        index=default_idx,
         key="stock_viewer_select",
     )
     st.session_state["viewer_ticker"] = selected_viewer
@@ -871,6 +1086,9 @@ def render_dashboard():
             mime="text/csv",
             key=f"download_{selected_viewer}_{period}_{interval}",
         )
+
+    # 4. Key Financial Metrics & Latest Headlines Below Stock Viewer
+    render_viewer_fundamentals_and_news(selected_viewer)
 
 
 render_dashboard()
