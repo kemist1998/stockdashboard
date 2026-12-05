@@ -319,90 +319,146 @@ def format_news_date(raw_date) -> str:
     return ""
 
 
-@st.cache_data(ttl=600, show_spinner=False)
-def fetch_ticker_fundamentals_and_news(symbol: str) -> tuple[dict, list[dict]]:
-    """Fetch key financial metrics and latest headlines for the Stock Viewer ticker."""
+def _build_fundamentals_and_news_payload(symbol: str) -> tuple[dict, list[dict], bool]:
+    """Fetch key metrics and headlines using .info plus cloud-resilient fallbacks."""
+    t = yf.Ticker(symbol)
+
+    # 1. Primary source: .info (can be rate-limited on shared cloud IPs)
     try:
-        t = yf.Ticker(symbol)
         info = t.info or {}
     except Exception:
         info = {}
 
+    # 2. Fallback 1: .fast_info for Market Cap, 52W Range, Currency, and Last Price
+    last_price = info.get("currentPrice") or info.get("regularMarketPrice")
     try:
-        raw_news = t.news or []
+        fast = t.fast_info
+        market_cap = info.get("marketCap") or getattr(fast, "market_cap", None)
+        low_52 = info.get("fiftyTwoWeekLow") or getattr(fast, "year_low", None)
+        high_52 = info.get("fiftyTwoWeekHigh") or getattr(fast, "year_high", None)
+        currency = info.get("currency") or getattr(fast, "currency", None) or "USD"
+        if last_price is None:
+            last_price = getattr(fast, "last_price", None)
     except Exception:
-        raw_news = []
+        market_cap = info.get("marketCap")
+        low_52 = info.get("fiftyTwoWeekLow")
+        high_52 = info.get("fiftyTwoWeekHigh")
+        currency = info.get("currency") or "USD"
 
-    currency = info.get("currency") or "USD"
     curr_prefix = "$" if currency == "USD" else f"{currency} "
 
-    company_name = (
-        info.get("longName") or info.get("shortName") or symbol
-    )
+    # 3. Fallback 2: Quarterly financial statements for Revenue, EPS, Margin, and FCF
+    total_rev = info.get("totalRevenue")
+    trailing_eps = info.get("trailingEps")
+    profit_margin = info.get("profitMargins")
+    fcf = info.get("freeCashflow")
+    rev_growth = info.get("revenueGrowth")
+
+    if total_rev is None or trailing_eps is None or profit_margin is None:
+        try:
+            inc = t.quarterly_income_stmt
+            if inc is not None and not inc.empty:
+                recent_q = inc.iloc[:, :4]
+                if total_rev is None and "Total Revenue" in recent_q.index:
+                    rev_vals = recent_q.loc["Total Revenue"].dropna()
+                    if not rev_vals.empty:
+                        total_rev = float(rev_vals.sum())
+                if rev_growth is None and "Total Revenue" in inc.index and inc.shape[1] >= 5:
+                    q_latest = inc.loc["Total Revenue"].iloc[0]
+                    q_yoy = inc.loc["Total Revenue"].iloc[4]
+                    if pd.notna(q_latest) and pd.notna(q_yoy) and float(q_yoy) != 0:
+                        rev_growth = (float(q_latest) - float(q_yoy)) / abs(float(q_yoy))
+                if (
+                    profit_margin is None
+                    and total_rev
+                    and "Net Income" in recent_q.index
+                ):
+                    ni_vals = recent_q.loc["Net Income"].dropna()
+                    if not ni_vals.empty:
+                        profit_margin = float(ni_vals.sum()) / total_rev
+                if trailing_eps is None and "Diluted EPS" in recent_q.index:
+                    eps_vals = recent_q.loc["Diluted EPS"].dropna()
+                    if not eps_vals.empty:
+                        trailing_eps = float(eps_vals.sum())
+        except Exception:
+            pass
+
+    if fcf is None:
+        try:
+            cf = t.quarterly_cashflow
+            if cf is not None and not cf.empty and "Free Cash Flow" in cf.index:
+                fcf_vals = cf.iloc[:, :4].loc["Free Cash Flow"].dropna()
+                if not fcf_vals.empty:
+                    fcf = float(fcf_vals.sum())
+        except Exception:
+            pass
+
+    trailing_pe = info.get("trailingPE")
+    if (
+        trailing_pe is None
+        and last_price is not None
+        and trailing_eps is not None
+        and trailing_eps > 0
+    ):
+        trailing_pe = float(last_price) / float(trailing_eps)
+
+    company_name = info.get("longName") or info.get("shortName") or symbol
     sector = info.get("sector") or ""
     industry = info.get("industry") or ""
-    quote_type = info.get("quoteType") or ""
 
     div_yield = info.get("dividendYield")
     if div_yield is not None:
-        # yfinance returns dividendYield either as a fraction (0.005) or percent (0.50) depending on version
         div_pct = div_yield * 100.0 if div_yield < 0.25 else float(div_yield)
         div_str = f"{div_pct:.2f}%"
     else:
         div_str = "N/A"
 
-    profit_margin = info.get("profitMargins")
     margin_str = f"{profit_margin * 100.0:.2f}%" if profit_margin is not None else "N/A"
-
-    rev_growth = info.get("revenueGrowth")
     rev_growth_str = f"{rev_growth * 100.0:+.2f}%" if rev_growth is not None else "N/A"
 
-    low_52 = info.get("fiftyTwoWeekLow")
-    high_52 = info.get("fiftyTwoWeekHigh")
-    if low_52 is not None and high_52 is not None:
-        range_52_str = f"{curr_prefix}{low_52:,.2f} – {curr_prefix}{high_52:,.2f}"
-    else:
-        range_52_str = "N/A"
+    range_52_str = (
+        f"{curr_prefix}{low_52:,.2f} – {curr_prefix}{high_52:,.2f}"
+        if (low_52 is not None and high_52 is not None)
+        else "N/A"
+    )
 
-    fundamentals = {
-        "company_name": company_name,
-        "sector": sector,
-        "industry": industry,
-        "quote_type": quote_type,
-        "metrics": [
-            ("Market Cap", format_large_number(info.get("marketCap"), prefix=curr_prefix)),
-            (
-                "Trailing P/E",
-                f"{info['trailingPE']:.2f}x" if info.get("trailingPE") is not None else "N/A",
-            ),
-            (
-                "Forward P/E",
-                f"{info['forwardPE']:.2f}x" if info.get("forwardPE") is not None else "N/A",
-            ),
-            (
-                "EPS (TTM)",
-                f"{curr_prefix}{info['trailingEps']:,.2f}"
-                if info.get("trailingEps") is not None
-                else "N/A",
-            ),
-            ("Revenue (TTM)", format_large_number(info.get("totalRevenue"), prefix=curr_prefix)),
-            ("Revenue Growth (YoY)", rev_growth_str),
-            ("Profit Margin", margin_str),
-            ("Free Cash Flow", format_large_number(info.get("freeCashflow"), prefix=curr_prefix)),
-            ("52-Week Range", range_52_str),
-            ("Dividend Yield", div_str),
-            (
-                "Beta (5Y)",
-                f"{info['beta']:.2f}" if info.get("beta") is not None else "N/A",
-            ),
-            (
-                "Analyst Target Mean",
-                f"{curr_prefix}{info['targetMeanPrice']:,.2f}"
-                if info.get("targetMeanPrice") is not None
-                else "N/A",
-            ),
-        ],
-    }
+    metrics = [
+        ("Market Cap", format_large_number(market_cap, prefix=curr_prefix)),
+        (
+            "Trailing P/E",
+            f"{trailing_pe:.2f}x" if trailing_pe is not None else "N/A",
+        ),
+        (
+            "Forward P/E",
+            f"{info['forwardPE']:.2f}x" if info.get("forwardPE") is not None else "N/A",
+        ),
+        (
+            "EPS (TTM)",
+            f"{curr_prefix}{trailing_eps:,.2f}" if trailing_eps is not None else "N/A",
+        ),
+        ("Revenue (TTM)", format_large_number(total_rev, prefix=curr_prefix)),
+        ("Revenue Growth (YoY)", rev_growth_str),
+        ("Profit Margin", margin_str),
+        ("Free Cash Flow", format_large_number(fcf, prefix=curr_prefix)),
+        ("52-Week Range", range_52_str),
+        ("Dividend Yield", div_str),
+        (
+            "Beta (5Y)",
+            f"{info['beta']:.2f}" if info.get("beta") is not None else "N/A",
+        ),
+        (
+            "Analyst Target Mean",
+            f"{curr_prefix}{info['targetMeanPrice']:,.2f}"
+            if info.get("targetMeanPrice") is not None
+            else "N/A",
+        ),
+    ]
+
+    # 4. News headlines
+    try:
+        raw_news = t.news or []
+    except Exception:
+        raw_news = []
 
     headlines = []
     for item in raw_news[:8]:
@@ -439,7 +495,37 @@ def fetch_ticker_fundamentals_and_news(symbol: str) -> tuple[dict, list[dict]]:
             }
         )
 
+    fundamentals = {
+        "company_name": company_name,
+        "sector": sector,
+        "industry": industry,
+        "metrics": metrics,
+    }
+    has_any_metric = any(val != "N/A" for _, val in metrics)
+    return fundamentals, headlines, has_any_metric
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_fundamentals_and_news(symbol: str) -> tuple[dict, list[dict]]:
+    fundamentals, headlines, has_any_metric = _build_fundamentals_and_news_payload(symbol)
+    if not has_any_metric and not headlines:
+        # Raise so @st.cache_data does NOT cache transient rate-limit failures
+        raise RuntimeError(f"Empty fundamental payload for {symbol}")
     return fundamentals, headlines
+
+
+def fetch_ticker_fundamentals_and_news(symbol: str) -> tuple[dict, list[dict]]:
+    """Retrieve fundamentals & news without caching temporary rate-limit failures."""
+    cache_store = st.session_state.setdefault("fundamentals_fallback_cache", {})
+    try:
+        fundamentals, headlines = _cached_fundamentals_and_news(symbol)
+        cache_store[symbol] = (fundamentals, headlines)
+        return fundamentals, headlines
+    except Exception:
+        if symbol in cache_store:
+            return cache_store[symbol]
+        fundamentals, headlines, _ = _build_fundamentals_and_news_payload(symbol)
+        return fundamentals, headlines
 
 
 def render_viewer_fundamentals_and_news(symbol: str):
@@ -485,7 +571,7 @@ def render_viewer_fundamentals_and_news(symbol: str):
             st.caption("No recent headlines returned for this symbol.")
             return
 
-        for idx, article in enumerate(headlines):
+        for article in headlines:
             meta_line = " · ".join(
                 p for p in (article["publisher"], article["pub_date"]) if p
             )
